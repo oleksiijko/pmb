@@ -11,6 +11,13 @@ All notable changes to PMB are documented here.
   removes stale files, and rolls back file moves on an I/O failure.
 
 ### Fixed
+- `pmb workspace pull` works when the workspace has uncommitted changes, which a
+  running daemon always leaves behind. It used to fail, and the manual
+  `git restore . && git pull` workaround can corrupt `events.sqlite` if the daemon
+  still has it open. Local changes are now committed first; if both sides
+  changed, one side is activated as a whole and the other stays in git history.
+- `pmb workspace pull` refuses to replace a database that another process
+  (daemon, MCP server, dashboard) has open.
 - The dashboard retries an unavailable default port with an OS-assigned port.
   The startup message and `--open` use the address of the bound server.
 - Cold prepare-context hooks accept prompts beginning with a dash and keep
