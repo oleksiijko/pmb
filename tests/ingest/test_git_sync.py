@@ -6,6 +6,7 @@ cleanly if git isn't installed.
 from __future__ import annotations
 
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from pmb.core.git_sync import WorkspaceGitSync, clone_workspace
+from pmb.core.sqlite_helper import patch_global_sqlite3
 
 pytestmark = pytest.mark.skipif(
     shutil.which("git") is None, reason="git not installed"
@@ -174,3 +176,138 @@ def test_pull_after_remote_change(env):
     res = sync.pull(strategy="theirs")
     assert res.ok, res.detail
     assert "Changed" in (ws / "meta.yaml").read_text(encoding="utf-8")
+
+
+def _add_row(ws: Path, text: str) -> None:
+    con = sqlite3.connect(ws / "events.sqlite")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE IF NOT EXISTS events (content TEXT)")
+        con.execute("INSERT INTO events VALUES (?)", (text,))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _rows(ws: Path) -> list[str]:
+    con = sqlite3.connect(ws / "events.sqlite")
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        return [r[0] for r in con.execute("SELECT content FROM events ORDER BY rowid")]
+    finally:
+        con.close()
+
+
+def _head(ws: Path) -> str:
+    return subprocess.run(["git", "-C", str(ws), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+@pytest.fixture
+def two_machines(env):
+    """A workspace with a real database, and a remote that is one sync ahead."""
+    ws, remote, root = env
+    (ws / "events.sqlite").unlink()
+    _add_row(ws, "base")
+    sync = WorkspaceGitSync(ws)
+    sync.init(remote=remote)
+    assert sync.push().ok
+    assert clone_workspace(remote, "other", root).ok
+    other = root / "workspaces" / "other"
+    _add_row(other, "from other machine")
+    (other / "vectors.lance" / "data.bin").write_bytes(b"other-vectors")
+    assert WorkspaceGitSync(other).push().ok
+    return ws, other, sync
+
+
+def test_pull_with_uncommitted_changes_activates_remote_and_keeps_local(two_machines):
+    ws, _, sync = two_machines
+    _add_row(ws, "only here")
+    (ws / "vectors.lance" / "local-only.bin").write_bytes(b"local-vectors")
+
+    res = sync.pull()
+
+    assert res.ok, res.detail
+    assert _rows(ws) == ["base", "from other machine"]
+    # the index comes from the same side as the database, not a mix of both
+    assert (ws / "vectors.lance" / "data.bin").read_bytes() == b"other-vectors"
+    assert not (ws / "vectors.lance" / "local-only.bin").exists()
+    # the local memory can still be recovered from git
+    kept = res.extra["kept_commit"]
+    assert kept[:10] in res.detail
+    blob = subprocess.run(["git", "-C", str(ws), "show", f"{kept}:events.sqlite"],
+                          capture_output=True, check=True).stdout
+    assert b"only here" in blob
+    # and the merged history can be pushed back
+    assert sync.push().ok
+
+
+def test_pull_ours_keeps_local_version(two_machines):
+    ws, _, sync = two_machines
+    _add_row(ws, "only here")
+    res = sync.pull(strategy="ours")
+    assert res.ok, res.detail
+    assert _rows(ws) == ["base", "only here"]
+    assert (ws / "vectors.lance" / "data.bin").read_bytes() == b"vector-bytes"
+    assert sync.push().ok
+
+
+def test_pull_refuses_while_database_is_open(two_machines):
+    ws, _, sync = two_machines
+    patch_global_sqlite3()  # as in the real CLI, where importing the engine does this
+    _add_row(ws, "only here")
+    before = _head(ws)
+    con = sqlite3.connect(ws / "events.sqlite")
+    try:
+        con.execute("SELECT * FROM events").fetchall()  # idle afterwards, like a warm daemon
+        res = sync.pull()
+        assert not res.ok
+        assert "open in another process" in res.detail
+        assert _head(ws) == before
+        con.execute("INSERT INTO events VALUES ('written after refusal')")
+        con.commit()
+    finally:
+        con.close()
+    assert _rows(ws) == ["base", "only here", "written after refusal"]
+
+    assert sync.pull().ok  # works once the other process is gone
+    assert _rows(ws) == ["base", "from other machine"]
+
+
+def test_pull_replaces_corrupt_database_and_stale_journal(two_machines):
+    ws, _, sync = two_machines
+    (ws / "events.sqlite").write_bytes(b"SQLite format 3\x00" + b"\xff" * 8176)
+    (ws / "events.sqlite-wal").write_bytes(b"stale journal")
+    res = sync.pull()
+    assert res.ok, res.detail
+    assert not (ws / "events.sqlite-wal").exists()
+    assert _rows(ws) == ["base", "from other machine"]
+
+
+def test_pull_without_remote_changes_leaves_local_changes_alone(env):
+    ws, remote, _ = env
+    sync = WorkspaceGitSync(ws)
+    sync.init(remote=remote)
+    sync.push()
+    before = _head(ws)
+    (ws / "meta.yaml").write_text("id: test\nname: Edited\n", encoding="utf-8")
+    res = sync.pull()
+    assert res.ok, res.detail
+    assert "up to date" in res.detail
+    assert _head(ws) == before
+    assert "Edited" in (ws / "meta.yaml").read_text(encoding="utf-8")
+
+
+def test_pull_refuses_unrelated_history(env):
+    ws, remote, root = env
+    WorkspaceGitSync(ws).init(remote=remote)
+    WorkspaceGitSync(ws).push()
+    fresh = root / "workspaces" / "fresh"
+    _seed_workspace(fresh)
+    sync = WorkspaceGitSync(fresh)
+    sync.init(remote=remote)
+    res = sync.pull()
+    assert not res.ok
+    assert "no history" in res.detail
+    assert "clone" in res.extra["hint"]
+    assert (fresh / "events.sqlite").exists()

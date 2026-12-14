@@ -16,6 +16,11 @@ pmb workspace pull      # on another machine
 pmb workspace status
 ```
 
+Stop everything that uses the workspace before pulling (`pmb daemon stop`, the
+dashboard, open agents); `pull` refuses while the database is open. Databases
+can't be merged: if both machines have new memory, the remote version becomes
+active and yours stays in git history. Use `--ours` to keep yours active instead.
+
 For a public remote, encrypt into one portable bundle:
 
 ```bash

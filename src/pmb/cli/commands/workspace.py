@@ -77,17 +77,37 @@ def workspace_push(
         raise typer.Exit(1)
 
 
+def _daemon_serves(ws) -> bool:
+    """True if a live daemon serves this workspace. It may be warm or starting
+    without a database connection yet, which the lock check in pull can't see."""
+    from pmb.cli.commands.daemon import _probe
+    from pmb.mcp.registry import find_live_daemon
+    live = find_live_daemon(str(ws.pmb_home))
+    if not live:
+        return False
+    health = _probe(live.get("host") or "127.0.0.1", int(live["port"]), timeout=2.0)
+    # The registry doesn't record the workspace id; no answer means we can't rule it out.
+    return health is None or health.get("workspace") == ws.id
+
+
 @workspace_app.command("pull")
 def workspace_pull(
     remote: str = typer.Option("origin", "--remote", "-r"),
     branch: str = typer.Option("main", "--branch", "-b"),
     ours: bool = typer.Option(
         False, "--ours",
-        help="On binary conflict keep LOCAL memory (default: remote wins).",
+        help="If both sides changed, keep LOCAL memory (default: remote wins).",
     ),
 ):
-    """Pull workspace memory from the git remote (remote wins on conflict)."""
+    """Pull workspace memory from the git remote (remote wins if both sides changed).
+
+    Stop the daemon, dashboard and agents using this workspace first.
+    """
     sync, ws = _sync_for_current_workspace()
+    if _daemon_serves(ws):
+        console.print("[red]workspace pull:[/] the memory daemon is running; nothing was changed")
+        console.print("[dim]Run `pmb daemon stop`, pull again, then `pmb daemon start`.[/]")
+        raise typer.Exit(1)
     res = sync.pull(remote=remote, branch=branch, strategy="ours" if ours else "theirs")
     color = "green" if res.ok else "red"
     console.print(f"[{color}]workspace pull:[/] {res.detail}")
